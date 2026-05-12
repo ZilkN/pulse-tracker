@@ -993,7 +993,12 @@ header h1 .logo { color: var(--accent); }
       <h2>Pulse Tracker</h2>
       <p>Tu anotador personal de entrenamiento</p>
       <input type="email" id="email-input" placeholder="tu@email.com" autocomplete="email" />
-      <button class="btn" id="login-btn">Enviar magic link</button>
+      <input type="password" id="password-input" placeholder="Contraseña" autocomplete="current-password" style="width:100%; padding:14px 16px; background:var(--bg); border:1px solid var(--bg-3); border-radius:10px; color:var(--text); font-size:16px; margin-bottom:16px;" />
+      <button class="btn" id="login-btn">Entrar</button>
+      <button class="btn btn-secondary" id="signup-btn" style="margin-top:10px;">Crear cuenta</button>
+      <p style="margin-top:14px; font-size:12px; color:var(--text-dim);">
+        ¿Olvidaste tu password? <a href="#" id="forgot-link" style="color:var(--accent); text-decoration:none;">Recupérala</a>
+      </p>
       <p id="login-msg" style="margin-top:16px; font-size:13px;"></p>
     </div>
   </div>
@@ -1331,14 +1336,6 @@ async function init() {
   // Inicializa cliente Supabase
   supa = window.supabase.createClient(config.url, config.key);
 
-  // Procesa magic link si venimos del email
-  // (Supabase pone el token en el hash de la URL al hacer click en el magic link)
-  if (window.location.hash.includes('access_token')) {
-    // Supabase JS lo detecta y guarda la sesión automáticamente
-    await new Promise(r => setTimeout(r, 300));
-    history.replaceState(null, '', window.location.pathname);
-  }
-
   // Verifica sesión
   const { data: { session } } = await supa.auth.getSession();
   if (session) {
@@ -1374,26 +1371,90 @@ $('save-config-btn').onclick = () => {
 };
 
 // =====================================================================
-// LOGIN (magic link)
+// LOGIN (email + password)
 // =====================================================================
-$('login-btn').onclick = async () => {
+
+function getLoginCreds() {
   const email = $('email-input').value.trim();
-  if (!email) { toast('Pon tu email', 'error'); return; }
+  const password = $('password-input').value;
+  if (!email) { toast('Pon tu email', 'error'); return null; }
+  if (!password) { toast('Pon tu contraseña', 'error'); return null; }
+  if (password.length < 6) { toast('Mínimo 6 caracteres', 'error'); return null; }
+  return { email, password };
+}
+
+// Entrar (usuario existente)
+$('login-btn').onclick = async () => {
+  const creds = getLoginCreds();
+  if (!creds) return;
 
   $('login-btn').disabled = true;
-  $('login-msg').textContent = 'Enviando...';
+  $('signup-btn').disabled = true;
+  $('login-msg').textContent = 'Entrando...';
 
-  const { error } = await supa.auth.signInWithOtp({
-    email,
-    options: { emailRedirectTo: window.location.origin + window.location.pathname }
-  });
+  const { error } = await supa.auth.signInWithPassword(creds);
 
   $('login-btn').disabled = false;
+  $('signup-btn').disabled = false;
 
   if (error) {
     $('login-msg').textContent = '❌ ' + error.message;
   } else {
-    $('login-msg').innerHTML = '✅ Revisa tu email y haz click en el link. Puedes cerrar esta página.';
+    $('login-msg').textContent = '';
+    // onAuthStateChange dispara bootMainApp
+  }
+};
+
+// Crear cuenta (primer uso o usuario nuevo)
+$('signup-btn').onclick = async () => {
+  const creds = getLoginCreds();
+  if (!creds) return;
+
+  $('login-btn').disabled = true;
+  $('signup-btn').disabled = true;
+  $('login-msg').textContent = 'Creando cuenta...';
+
+  const { data, error } = await supa.auth.signUp({
+    email: creds.email,
+    password: creds.password,
+  });
+
+  $('login-btn').disabled = false;
+  $('signup-btn').disabled = false;
+
+  if (error) {
+    // Si ya existe el usuario (creado antes con magic link sin password), Supabase lo marca como "User already registered"
+    if (error.message.toLowerCase().includes('already')) {
+      $('login-msg').innerHTML = '⚠️ Ya tienes cuenta con ese email. Si nunca pusiste password, usa "Recupérala".';
+    } else {
+      $('login-msg').textContent = '❌ ' + error.message;
+    }
+    return;
+  }
+
+  // Si el proyecto tiene confirmación de email habilitada, dice que revise el correo
+  if (data.user && !data.session) {
+    $('login-msg').innerHTML = '✅ Revisa tu email y confirma. Luego regresa y dale Entrar.';
+  } else {
+    $('login-msg').textContent = '';
+    // Sesión activa de una, onAuthStateChange hace el resto
+  }
+};
+
+// Recuperar contraseña
+$('forgot-link').onclick = async (e) => {
+  e.preventDefault();
+  const email = $('email-input').value.trim();
+  if (!email) { toast('Pon tu email primero', 'error'); return; }
+
+  const { error } = await supa.auth.resetPasswordForEmail(email, {
+    redirectTo: window.location.origin + window.location.pathname,
+  });
+
+  if (error) {
+    $('login-msg').textContent = '❌ ' + error.message;
+  } else {
+    $('login-msg').innerHTML = '✅ Te envié un link a tu email para resetear el password.';
   }
 };
 
