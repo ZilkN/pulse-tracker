@@ -690,6 +690,71 @@ header h1 .logo { color: var(--accent); }
   to { transform: rotate(360deg); }
 }
 
+/* ---------- Save Button Flotante ---------- */
+.save-fab {
+  position: fixed;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  background: var(--success);
+  color: white;
+  border: none;
+  padding: 14px 28px;
+  border-radius: 999px;
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  min-width: 200px;
+  max-width: 90%;
+  transition: all 0.2s;
+  letter-spacing: 0.3px;
+}
+
+.save-fab:active { transform: translateX(-50%) scale(0.95); }
+.save-fab:disabled { opacity: 0.7; cursor: not-allowed; }
+
+.save-fab .count {
+  background: rgba(255, 255, 255, 0.25);
+  padding: 2px 8px;
+  border-radius: 10px;
+  margin-left: 4px;
+  font-size: 13px;
+}
+
+.save-fab.clean {
+  background: var(--bg-3);
+  color: var(--text-dim);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+}
+
+/* Esconder el FAB cuando no estamos en tab-today */
+body:not(.tab-today-active) .save-fab { display: none; }
+
+/* Indicador visual de set con cambios sin guardar */
+.set-row.dirty .set-input {
+  border-color: var(--warning);
+  background: rgba(245, 158, 11, 0.05);
+}
+
+.set-row.dirty {
+  position: relative;
+}
+
+.set-row.dirty::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 6px var(--warning);
+}
+
 /* ---------- Runs Wizard ---------- */
 .run-cta {
   background: linear-gradient(135deg, #065f46, #047857);
@@ -1062,7 +1127,13 @@ header h1 .logo { color: var(--accent); }
       <div id="exercises-list">
         <div class="loading">Cargando ejercicios...</div>
       </div>
+
+      <!-- Espacio para que el botón flotante no tape el último ejercicio -->
+      <div style="height: 100px;"></div>
     </div>
+
+    <!-- Botón flotante de guardar (solo visible en tab-today) -->
+    <button id="save-workout-btn" class="save-fab clean">✓ Todo guardado</button>
 
     <!-- TAB: PROGRESO (gráficas con Chart.js) -->
     <div id="tab-progress" class="hidden">
@@ -1463,6 +1534,7 @@ $('forgot-link').onclick = async (e) => {
 // =====================================================================
 async function bootMainApp() {
   show('main-screen');
+  document.body.classList.add('tab-today-active'); // FAB visible por default
   await loadExercises();
 
   // Selecciona día según día de la semana actual (martes=2, jueves=4, sábado=6)
@@ -1490,11 +1562,24 @@ $$('.tab').forEach(tab => {
     $('tab-progress').classList.toggle('hidden', tabName !== 'progress');
     $('tab-coach').classList.toggle('hidden', tabName !== 'coach');
     $('tab-history').classList.toggle('hidden', tabName !== 'history');
+    // Botón flotante de guardar SOLO visible en tab-today
+    document.body.classList.toggle('tab-today-active', tabName === 'today');
     if (tabName === 'history') await loadHistory();
     if (tabName === 'progress') await loadProgress();
     if (tabName === 'runs') await loadRuns();
   };
 });
+
+// Conecta el botón flotante de guardar
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('save-workout-btn');
+  if (btn) btn.onclick = saveWorkout;
+});
+// Backup por si el listener se carga después del DOMContentLoaded
+if (document.readyState !== 'loading') {
+  const btn = document.getElementById('save-workout-btn');
+  if (btn) btn.onclick = saveWorkout;
+}
 
 // =====================================================================
 // DAY PICKER
@@ -1504,6 +1589,19 @@ $$('.day-btn').forEach(btn => {
 });
 
 async function selectDay(day) {
+  // Si hay cambios sin guardar, avisar antes de cambiar de día
+  if (dirtySets.size > 0 && currentDay && currentDay !== day) {
+    const confirm = window.confirm(
+      `Tienes ${dirtySets.size} cambios sin guardar en ${dayLabel(currentDay)}. ` +
+      `¿Cambiar de día sin guardar? Tus datos quedan respaldados localmente.`
+    );
+    if (!confirm) {
+      // Re-marca visualmente el día actual
+      $$('.day-btn').forEach(b => b.classList.toggle('active', b.dataset.day === currentDay));
+      return;
+    }
+  }
+
   currentDay = day;
   $$('.day-btn').forEach(b => b.classList.toggle('active', b.dataset.day === day));
   $('day-title').textContent = dayLabel(day);
@@ -1513,9 +1611,45 @@ async function selectDay(day) {
   const dayExercises = exercises.filter(e => e.day === day);
   $('day-subtitle').textContent = `${dayExercises.length} ejercicios`;
 
+  // limpia dirty del día anterior
+  dirtySets.clear();
+  updateSaveButton();
+
   await ensureWorkoutForToday();
+
+  // Si hay backup local de hoy + este día_type, merge con lo que está en DB
+  const backup = loadLocalBackup();
+  if (backup) {
+    let recoveredCount = 0;
+    for (const [exId, sets] of Object.entries(backup)) {
+      if (!currentSets[exId]) currentSets[exId] = [];
+      for (const bs of sets) {
+        const existing = currentSets[exId].find(s => s.set_number === bs.set_number);
+        if (existing) {
+          // mantén id de DB pero usa los valores del backup si son más recientes (dirty)
+          if (bs.weight_kg !== existing.weight_kg || bs.reps !== existing.reps || bs.completed !== existing.completed) {
+            existing.weight_kg = bs.weight_kg;
+            existing.reps = bs.reps;
+            existing.completed = bs.completed;
+            dirtySets.add(dirtyKey(exId, bs.set_number));
+            recoveredCount++;
+          }
+        } else if (bs.weight_kg !== null || bs.reps !== null || bs.completed) {
+          // Set sin id (no en DB), agregar como nuevo
+          currentSets[exId].push({ ...bs });
+          dirtySets.add(dirtyKey(exId, bs.set_number));
+          recoveredCount++;
+        }
+      }
+    }
+    if (recoveredCount > 0) {
+      toast(`Recuperados ${recoveredCount} cambios sin guardar`, 'success');
+    }
+  }
+
   await loadLastSessions(dayExercises.map(e => e.id));
   renderExercises(dayExercises);
+  updateSaveButton();
 }
 
 // =====================================================================
@@ -1536,6 +1670,17 @@ async function loadExercises() {
 async function ensureWorkoutForToday() {
   const today = new Date().toISOString().slice(0, 10);
 
+  // 🔧 FIX: re-validar usuario actual desde Supabase, no usar variable cacheada
+  // (por si la sesión expiró o currentUser quedó desincronizado)
+  const { data: { user }, error: userErr } = await supa.auth.getUser();
+  if (userErr || !user) {
+    toast('Sesión expirada, vuelve a entrar', 'error');
+    console.error('No user in ensureWorkoutForToday:', userErr);
+    await supa.auth.signOut();
+    return;
+  }
+  currentUser = user; // refresca cache
+
   // ¿Ya hay workout de este día_type creado hoy?
   const { data, error } = await supa
     .from('workouts')
@@ -1545,7 +1690,11 @@ async function ensureWorkoutForToday() {
     .eq('day_type', currentDay)
     .maybeSingle();
 
-  if (error) { toast('Error: ' + error.message, 'error'); return; }
+  if (error) {
+    toast('Error consultando workout: ' + error.message, 'error');
+    console.error('ensureWorkoutForToday select error:', error);
+    return;
+  }
 
   if (data) {
     currentWorkout = data;
@@ -1555,7 +1704,11 @@ async function ensureWorkoutForToday() {
       .insert({ user_id: currentUser.id, workout_date: today, day_type: currentDay })
       .select()
       .single();
-    if (e2) { toast('Error: ' + e2.message, 'error'); return; }
+    if (e2 || !created) {
+      toast('Error creando workout: ' + (e2?.message || 'sin datos'), 'error');
+      console.error('ensureWorkoutForToday insert error:', e2, 'currentUser.id:', currentUser.id);
+      return;
+    }
     currentWorkout = created;
   }
 
@@ -1681,26 +1834,62 @@ function renderExercises(list) {
     h.onclick = () => h.parentElement.classList.toggle('open');
   });
 
+  // 🔄 Toggle del ✓ verde — SOLO en memoria, no toca DB
   $$('.set-check').forEach(check => {
-    check.onclick = () => toggleSet(check);
+    check.onclick = () => {
+      const row = check.closest('.set-row');
+      const isDone = check.classList.toggle('done');
+      updateLocalSet(row, { completed: isDone });
+    };
   });
 
+  // 🔄 Cambio de peso/reps — SOLO en memoria
   $$('.set-input').forEach(inp => {
-    inp.addEventListener('change', () => saveSetFromRow(inp.closest('.set-row')));
+    inp.addEventListener('input', () => {
+      updateLocalSet(inp.closest('.set-row'));
+      markDirty(inp.closest('.set-row'));
+    });
   });
+
+  // Re-aplicar marca dirty visual a sets que están pendientes de guardar
+  // (por ej. si vinieron de backup local al cambiar de día)
+  $$('.set-row').forEach(row => {
+    const exId = parseInt(row.dataset.exercise);
+    const setNum = parseInt(row.dataset.set);
+    if (dirtySets.has(dirtyKey(exId, setNum))) {
+      row.classList.add('dirty');
+    }
+  });
+
+  updateSaveButton();
 }
 
 // =====================================================================
-// SAVE: toggle completed + persistir
+// ESTADO LOCAL: actualizar memoria sin tocar DB
 // =====================================================================
-async function toggleSet(checkEl) {
-  const row = checkEl.closest('.set-row');
-  const isDone = checkEl.classList.toggle('done');
-  await saveSetFromRow(row, { completed: isDone });
-  if (isDone) toast('Serie guardada ✓', 'success');
+
+// Set de exerciseId → set_number con cambios sin guardar
+const dirtySets = new Set();
+
+function dirtyKey(exerciseId, setNumber) {
+  return `${exerciseId}:${setNumber}`;
 }
 
-async function saveSetFromRow(row, overrides = {}) {
+function markDirty(row) {
+  const exerciseId = parseInt(row.dataset.exercise);
+  const setNumber = parseInt(row.dataset.set);
+  dirtySets.add(dirtyKey(exerciseId, setNumber));
+  updateSaveButton();
+  row.classList.add('dirty');
+}
+
+function markClean() {
+  dirtySets.clear();
+  $$('.set-row.dirty').forEach(r => r.classList.remove('dirty'));
+  updateSaveButton();
+}
+
+function updateLocalSet(row, overrides = {}) {
   const exerciseId = parseInt(row.dataset.exercise);
   const setNumber = parseInt(row.dataset.set);
   const weightStr = row.querySelector('.weight-input').value;
@@ -1712,34 +1901,187 @@ async function saveSetFromRow(row, overrides = {}) {
   const weight = weightStr === '' ? null : parseFloat(weightStr);
   const reps = repsStr === '' ? null : parseInt(repsStr);
 
-  // ¿Existe ya en currentSets?
-  const existing = (currentSets[exerciseId] || []).find(s => s.set_number === setNumber);
+  if (!currentSets[exerciseId]) currentSets[exerciseId] = [];
+  const existing = currentSets[exerciseId].find(s => s.set_number === setNumber);
 
   if (existing) {
-    const { error } = await supa
-      .from('sets')
-      .update({ weight_kg: weight, reps, completed: isCompleted })
-      .eq('id', existing.id);
-    if (error) { toast('Error: ' + error.message, 'error'); return; }
     existing.weight_kg = weight;
     existing.reps = reps;
     existing.completed = isCompleted;
   } else {
-    const { data, error } = await supa
-      .from('sets')
-      .insert({
-        workout_id: currentWorkout.id,
-        exercise_id: exerciseId,
-        set_number: setNumber,
-        weight_kg: weight,
-        reps,
-        completed: isCompleted
-      })
-      .select()
-      .single();
-    if (error) { toast('Error: ' + error.message, 'error'); return; }
-    if (!currentSets[exerciseId]) currentSets[exerciseId] = [];
-    currentSets[exerciseId].push(data);
+    currentSets[exerciseId].push({
+      set_number: setNumber,
+      weight_kg: weight,
+      reps,
+      completed: isCompleted,
+      // sin id = nuevo, no existe en DB todavía
+    });
+  }
+
+  // marca dirty si hay algún dato real
+  if (weight !== null || reps !== null || isCompleted) {
+    dirtySets.add(dirtyKey(exerciseId, setNumber));
+    row.classList.add('dirty');
+    updateSaveButton();
+    persistLocalBackup();
+  }
+}
+
+function updateSaveButton() {
+  const btn = $('save-workout-btn');
+  if (!btn) return;
+  const count = dirtySets.size;
+  if (count === 0) {
+    btn.classList.add('clean');
+    btn.innerHTML = '✓ Todo guardado';
+  } else {
+    btn.classList.remove('clean');
+    btn.innerHTML = `💾 Guardar sesión <span class="count">(${count})</span>`;
+  }
+}
+
+// =====================================================================
+// LOCAL STORAGE: red de seguridad por si cierran app sin guardar
+// =====================================================================
+function backupKey() {
+  if (!currentUser || !currentDay) return null;
+  const today = new Date().toISOString().slice(0, 10);
+  return `pulse_backup_${currentUser.id}_${today}_${currentDay}`;
+}
+
+function persistLocalBackup() {
+  const key = backupKey();
+  if (!key) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(currentSets));
+  } catch (e) { /* silencioso, no es crítico */ }
+}
+
+function loadLocalBackup() {
+  const key = backupKey();
+  if (!key) return null;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+function clearLocalBackup() {
+  const key = backupKey();
+  if (!key) return;
+  try { localStorage.removeItem(key); } catch {}
+}
+
+// =====================================================================
+// SAVE BATCH: guarda toda la sesión en UNA llamada a Supabase
+// =====================================================================
+async function saveWorkout() {
+  const btn = $('save-workout-btn');
+  if (!btn) return;
+
+  // Verifica sesión fresca
+  const { data: { user }, error: userErr } = await supa.auth.getUser();
+  if (userErr || !user) {
+    toast('Sesión expirada, vuelve a entrar', 'error');
+    await supa.auth.signOut();
+    return;
+  }
+  currentUser = user;
+
+  if (!currentWorkout || !currentWorkout.id) {
+    toast('Error: no hay workout activo. Recarga.', 'error');
+    return;
+  }
+
+  btn.disabled = true;
+  btn.innerHTML = '⏳ Guardando...';
+
+  try {
+    // Construye array de sets a guardar (todos los que tengan datos reales)
+    const allSets = [];
+    for (const [exerciseId, sets] of Object.entries(currentSets)) {
+      for (const s of sets) {
+        // Solo guarda si tiene al menos peso, reps, o está completado
+        if (s.weight_kg !== null || s.reps !== null || s.completed) {
+          allSets.push({
+            id: s.id || undefined, // si tiene id es UPDATE, si no INSERT
+            workout_id: currentWorkout.id,
+            exercise_id: parseInt(exerciseId),
+            set_number: s.set_number,
+            weight_kg: s.weight_kg,
+            reps: s.reps,
+            completed: s.completed,
+          });
+        }
+      }
+    }
+
+    if (allSets.length === 0) {
+      toast('No hay nada que guardar', 'error');
+      btn.disabled = false;
+      updateSaveButton();
+      return;
+    }
+
+    // Separa en INSERTs (sin id) y UPDATEs (con id)
+    const toInsert = allSets.filter(s => !s.id).map(({id, ...rest}) => rest);
+    const toUpdate = allSets.filter(s => s.id);
+
+    let insertedData = [];
+    let errors = [];
+
+    // INSERT batch
+    if (toInsert.length > 0) {
+      const { data, error } = await supa.from('sets').insert(toInsert).select();
+      if (error) {
+        errors.push('Insert: ' + error.message);
+        console.error('Batch INSERT error:', error, 'data:', toInsert);
+      } else {
+        insertedData = data || [];
+      }
+    }
+
+    // UPDATEs (Supabase no permite update masivo con diferentes valores, se hace 1×1)
+    for (const s of toUpdate) {
+      const { error } = await supa
+        .from('sets')
+        .update({
+          weight_kg: s.weight_kg,
+          reps: s.reps,
+          completed: s.completed,
+        })
+        .eq('id', s.id);
+      if (error) {
+        errors.push(`Update set ${s.id}: ${error.message}`);
+        console.error('UPDATE error:', error);
+      }
+    }
+
+    if (errors.length > 0) {
+      toast('Algunos cambios no guardaron. Reintenta.', 'error');
+      console.error('Save errors:', errors);
+      btn.disabled = false;
+      updateSaveButton();
+      return;
+    }
+
+    // Actualiza ids en currentSets para los recién insertados
+    for (const newRow of insertedData) {
+      const exSets = currentSets[newRow.exercise_id] || [];
+      const match = exSets.find(s => s.set_number === newRow.set_number && !s.id);
+      if (match) match.id = newRow.id;
+    }
+
+    markClean();
+    clearLocalBackup();
+    toast(`✓ Guardado (${allSets.length} series)`, 'success');
+
+  } catch (err) {
+    toast('Error: ' + err.message, 'error');
+    console.error('saveWorkout exception:', err);
+  } finally {
+    btn.disabled = false;
+    updateSaveButton();
   }
 }
 
@@ -2428,10 +2770,39 @@ $('analyze-runs-btn').onclick = async () => {
 
 // =====================================================================
 // SW para PWA (instalable + offline básico)
+// Con detección automática de versión nueva
 // =====================================================================
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('sw.js').catch(() => {/* silencioso */});
+    navigator.serviceWorker.register('sw.js')
+      .then((reg) => {
+        // Verifica cada vez que se carga la página si hay versión nueva del SW
+        reg.update();
+
+        // Si detecta un nuevo SW esperando, fuerza activación
+        reg.addEventListener('updatefound', () => {
+          const newWorker = reg.installing;
+          if (newWorker) {
+            newWorker.addEventListener('statechange', () => {
+              if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                // Hay versión nueva esperando; actívala
+                newWorker.postMessage({ type: 'SKIP_WAITING' });
+                toast('Versión nueva disponible, recargando...', 'success');
+                setTimeout(() => location.reload(), 1500);
+              }
+            });
+          }
+        });
+      })
+      .catch(() => {/* silencioso */});
+
+    // Si el SW cambia (post-skipWaiting), recarga para usar el nuevo
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (refreshing) return;
+      refreshing = true;
+      location.reload();
+    });
   });
 }
 
